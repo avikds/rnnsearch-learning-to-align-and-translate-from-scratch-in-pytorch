@@ -14,6 +14,7 @@ python scaffold.py
 - [x] **2.** make_corpus
 - [x] **3.** make_batches
 - [x] **4.** BiEncoder
+- [x] **5.** AlignmentModel
 
 ---
 

@@ -368,3 +368,146 @@ class BiEncoder(nn.Module):
 
         return annotations
 
+# Step 5 - AlignmentModel
+class AlignmentModel(nn.Module):
+    """
+    Additive alignment model (Bahdanau attention) for RNNsearch.
+
+    Computes alignment scores between the previous decoder state
+    and every encoder annotation, then produces normalized attention
+    weights and a weighted context vector.
+    """
+
+    def __init__(self, dec_size, ann_size, align_size):
+        """
+        Initialize the additive attention layers.
+
+        Args:
+            dec_size (int): Dimensionality of the decoder hidden state.
+            ann_size (int): Dimensionality of encoder annotations.
+            align_size (int): Dimensionality of the alignment space.
+        """
+        super().__init__()
+
+        # Project the previous decoder state into the alignment space.
+        self.W_a = nn.Linear(
+            dec_size,
+            align_size,
+            bias=False
+        )
+
+        # Project encoder annotations into the alignment space.
+        self.U_a = nn.Linear(
+            ann_size,
+            align_size,
+            bias=False
+        )
+
+        # Project alignment representations into scalar energy scores.
+        self.v_a = nn.Linear(
+            align_size,
+            1,
+            bias=False
+        )
+
+        # Apply the initialization specified in the original paper.
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        """
+        Initialize the alignment parameters.
+
+        W_a and U_a are initialized from a normal distribution
+        with mean 0 and standard deviation 0.001.
+
+        v_a is initialized to zero.
+        """
+        nn.init.normal_(self.W_a.weight, mean=0.0, std=0.001)
+        nn.init.normal_(self.U_a.weight, mean=0.0, std=0.001)
+        nn.init.zeros_(self.v_a.weight)
+
+    def precompute(self, annotations):
+        """
+        Precompute encoder annotation projections.
+
+        This avoids repeatedly applying U_a to the same encoder
+        annotations at every decoder time step.
+
+        Args:
+            annotations (torch.Tensor): Encoder annotations
+                of shape (B, T, ann_size).
+
+        Returns:
+            torch.Tensor: Projected annotations of shape
+                (B, T, align_size).
+        """
+        return self.U_a(annotations)
+
+    def forward(self, s_prev, annotations, src_mask, Uh=None):
+        """
+        Compute attention weights and the context vector.
+
+        The additive alignment score for source position j is:
+
+            e_j = v_a^T tanh(W_a * s_prev + U_a * h_j)
+
+        Padded source positions are masked before applying softmax.
+
+        Args:
+            s_prev (torch.Tensor): Previous decoder state,
+                shape (B, dec_size).
+
+            annotations (torch.Tensor): Encoder annotations,
+                shape (B, T, ann_size).
+
+            src_mask (torch.Tensor): Boolean source mask,
+                shape (B, T).
+
+            Uh (torch.Tensor or None): Optional precomputed encoder
+                projections, shape (B, T, align_size).
+
+        Returns:
+            tuple:
+                context: Weighted encoder annotations,
+                    shape (B, ann_size).
+
+                alpha: Normalized attention weights,
+                    shape (B, T).
+        """
+        # Compute encoder projections if they have not been precomputed.
+        if Uh is None:
+            Uh = self.precompute(annotations)
+
+        # Project the previous decoder state and add a time dimension.
+        # Shape: (B, 1, align_size).
+        decoder_projection = self.W_a(s_prev).unsqueeze(1)
+
+        # Combine decoder and encoder projections.
+        # Broadcasting applies the decoder state to every source position.
+        # Shape: (B, T, align_size).
+        combined = decoder_projection + Uh
+
+        # Apply tanh and project to scalar alignment energies.
+        # Shape after squeeze: (B, T).
+        energies = self.v_a(torch.tanh(combined)).squeeze(-1)
+
+        # Mask padded source positions so they receive zero attention.
+        energies = energies.masked_fill(
+            ~src_mask.bool(),
+            float("-inf")
+        )
+
+        # Normalize alignment energies into attention probabilities.
+        # Softmax is applied across the source sequence dimension.
+        # Shape: (B, T).
+        alpha = torch.softmax(energies, dim=1)
+
+        # Compute the weighted sum of encoder annotations.
+        # Shape: (B, ann_size).
+        context = torch.bmm(
+            alpha.unsqueeze(1),
+            annotations
+        ).squeeze(1)
+
+        return context, alpha
+
