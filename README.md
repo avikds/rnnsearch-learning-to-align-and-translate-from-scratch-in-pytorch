@@ -16,6 +16,7 @@ python scaffold.py
 - [x] **4.** BiEncoder
 - [x] **5.** AlignmentModel
 - [x] **6.** MaxoutReadout
+- [x] **7.** RNNsearch
 
 ---
 

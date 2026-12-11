@@ -627,3 +627,261 @@ class MaxoutReadout(nn.Module):
 
         return logits
 
+# Step 7 - RNNsearch
+def init_weights(model, std=0.1):
+    """
+    Initialize model parameters following the RNNsearch specifications.
+
+    Initialization rules:
+        1. All biases are initialized to zero.
+        2. Every recurrent hidden-to-hidden matrix is divided into
+           three gate blocks, each initialized orthogonally.
+        3. All remaining parameters are initialized from a normal
+           distribution with mean 0 and standard deviation std.
+
+    Args:
+        model (nn.Module): Model whose parameters will be initialized.
+        std (float): Standard deviation for normal initialization.
+    """
+    for name, p in model.named_parameters():
+
+        if "bias" in name:
+            # Initialize all bias parameters to zero.
+            nn.init.zeros_(p)
+
+        elif "weight_hh" in name:
+            # GRU recurrent matrices contain three gate blocks.
+            # Initialize each hidden_size x hidden_size block separately.
+            for block in p.data.chunk(3, dim=0):
+                nn.init.orthogonal_(block)
+
+        else:
+            # Initialize all remaining parameters from N(0, std^2).
+            nn.init.normal_(p, mean=0.0, std=std)
+
+
+class RNNsearch(nn.Module):
+    """
+    Complete attention-based RNNsearch neural machine translation model.
+
+    Architecture:
+        1. Bidirectional GRU encoder.
+        2. Additive alignment model (Bahdanau attention).
+        3. GRUCell-based autoregressive decoder.
+        4. Deep output layer with maxout units.
+
+    The encoder produces an annotation for every source token.
+    The decoder computes a new attention context vector at every
+    target decoding step.
+    """
+
+    def __init__(
+        self,
+        src_vocab,
+        tgt_vocab,
+        embed_size=32,
+        hidden_size=64,
+        align_size=64,
+        maxout_size=32
+    ):
+        """
+        Initialize the complete RNNsearch model.
+
+        Args:
+            src_vocab (int): Source vocabulary size.
+            tgt_vocab (int): Target vocabulary size.
+            embed_size (int): Source and target embedding dimension.
+            hidden_size (int): Hidden dimension of each GRU direction
+                and the decoder.
+            align_size (int): Attention alignment dimension.
+            maxout_size (int): Number of maxout units.
+        """
+        super().__init__()
+
+        n = hidden_size
+
+        # Bidirectional GRU encoder.
+        # Output annotations have dimension 2 * hidden_size.
+        self.encoder = BiEncoder(
+            src_vocab,
+            embed_size,
+            n
+        )
+
+        # Target vocabulary embedding layer.
+        self.tgt_embed = nn.Embedding(
+            tgt_vocab,
+            embed_size
+        )
+
+        # Transform the backward encoder state into the initial
+        # decoder hidden state.
+        self.W_s = nn.Linear(n, n)
+
+        # Additive attention over bidirectional encoder annotations.
+        self.attention = AlignmentModel(
+            n,
+            2 * n,
+            align_size
+        )
+
+        # Decoder GRUCell receives the concatenation of the previous
+        # target embedding and the attention context vector.
+        self.cell = nn.GRUCell(
+            embed_size + 2 * n,
+            n
+        )
+
+        # Deep output layer with maxout units.
+        self.readout = MaxoutReadout(
+            n,
+            embed_size,
+            2 * n,
+            maxout_size,
+            tgt_vocab
+        )
+
+        # Initialize all model parameters.
+        init_weights(self)
+
+        # Restore the attention model's paper-specific initialization.
+        # This must happen after the general initialization above.
+        self.attention.reset_parameters()
+
+    def encode(self, src, src_mask):
+        """
+        Encode the source sentences and initialize the decoder state.
+
+        Args:
+            src (torch.Tensor): Source token IDs, shape (B, Tx).
+            src_mask (torch.Tensor): Source padding mask, shape (B, Tx).
+
+        Returns:
+            tuple:
+                memory: (annotations, Uh, src_mask)
+                    annotations: (B, Tx, 2 * hidden_size)
+                    Uh: Precomputed attention projections.
+                    src_mask: Original source mask.
+
+                s0: Initial decoder state, shape (B, hidden_size).
+        """
+        # Generate bidirectional encoder annotations.
+        annotations = self.encoder(src, src_mask)
+
+        # Precompute encoder projections for repeated attention calls.
+        Uh = self.attention.precompute(annotations)
+
+        # Extract the backward state from the first annotation.
+        # It represents the backward GRU after reading the full sentence.
+        n = annotations.size(-1) // 2
+        backward_first = annotations[:, 0, n:]
+
+        # Calculate the initial decoder hidden state.
+        s0 = torch.tanh(self.W_s(backward_first))
+
+        # Store encoder information for subsequent decoding steps.
+        memory = (annotations, Uh, src_mask)
+
+        return memory, s0
+
+    def decode_step(self, y_prev, s, memory):
+        """
+        Perform one attention-based decoder step.
+
+        Args:
+            y_prev (torch.Tensor): Previous target token IDs,
+                shape (B,).
+
+            s (torch.Tensor): Previous decoder hidden state,
+                shape (B, hidden_size).
+
+            memory (tuple): Encoder memory containing
+                (annotations, Uh, src_mask).
+
+        Returns:
+            tuple:
+                logits: Target vocabulary logits, shape (B, tgt_vocab).
+                s_new: Updated decoder state, shape (B, hidden_size).
+                alpha: Attention weights, shape (B, Tx).
+        """
+        annotations, Uh, src_mask = memory
+
+        # Embed the previous target word.
+        y_emb = self.tgt_embed(y_prev)
+
+        # Compute the context vector and attention weights
+        # using the previous decoder state.
+        c, alpha = self.attention(
+            s,
+            annotations,
+            src_mask,
+            Uh
+        )
+
+        # Concatenate the target embedding and attention context.
+        decoder_input = torch.cat(
+            [y_emb, c],
+            dim=-1
+        )
+
+        # Update the decoder hidden state using the GRUCell.
+        s_new = self.cell(decoder_input, s)
+
+        # Generate vocabulary logits using the maxout readout layer.
+        logits = self.readout(
+            s_new,
+            y_emb,
+            c
+        )
+
+        return logits, s_new, alpha
+
+    def forward(self, src, src_mask, tgt_in):
+        """
+        Perform teacher-forced decoding over the target input sequence.
+
+        At each target position, the decoder:
+            1. Reads the previous target token.
+            2. Computes a fresh attention context vector.
+            3. Updates its hidden state.
+            4. Produces target vocabulary logits.
+
+        Args:
+            src (torch.Tensor): Source token IDs, shape (B, Tx).
+            src_mask (torch.Tensor): Source mask, shape (B, Tx).
+            tgt_in (torch.Tensor): Target input IDs prefixed with BOS,
+                shape (B, Ty).
+
+        Returns:
+            tuple:
+                logits: Vocabulary predictions, shape (B, Ty, V).
+                alphas: Attention weights, shape (B, Ty, Tx).
+        """
+        # Encode the source sentence and initialize the decoder.
+        memory, s = self.encode(src, src_mask)
+
+        logits_list = []
+        alphas_list = []
+
+        # Decode one target position at a time using teacher forcing.
+        for t in range(tgt_in.size(1)):
+
+            # Obtain the previous target token for this time step.
+            y_prev = tgt_in[:, t]
+
+            # Perform one decoder step.
+            logits, s, alpha = self.decode_step(
+                y_prev,
+                s,
+                memory
+            )
+
+            logits_list.append(logits)
+            alphas_list.append(alpha)
+
+        # Stack outputs along the target sequence dimension.
+        logits = torch.stack(logits_list, dim=1)
+        alphas = torch.stack(alphas_list, dim=1)
+
+        return logits, alphas
+
