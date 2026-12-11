@@ -12,6 +12,7 @@ python scaffold.py
 
 - [x] **1.** toy_translate
 - [x] **2.** make_corpus
+- [x] **3.** make_batches
 
 ---
 

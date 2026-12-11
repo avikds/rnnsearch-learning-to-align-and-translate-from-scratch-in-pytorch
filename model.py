@@ -152,3 +152,129 @@ def make_corpus(n, min_len, max_len, seed):
 
     return corpus
 
+# Step 3 - make_batches
+import torch
+
+
+def pad_batch(pairs):
+    """
+    Convert a list of sentence pairs into padded PyTorch tensors.
+
+    Each pair contains:
+        (src_ids, tgt_ids, align)
+
+    Creates five tensors:
+        src:      Padded source sequences.
+        src_mask: Boolean mask identifying non-padding source tokens.
+        tgt_in:   Target sequences prefixed with BOS.
+        tgt_out:  Target sequences suffixed with EOS.
+        tgt_mask: Boolean mask identifying non-padding target tokens.
+
+    Args:
+        pairs (list): List of (src_ids, tgt_ids, align) triples.
+
+    Returns:
+        tuple[torch.Tensor, ...]:
+            (src, src_mask, tgt_in, tgt_out, tgt_mask)
+    """
+    if not pairs:
+        raise ValueError("pairs must contain at least one sentence pair.")
+
+    # Determine the maximum source and target sequence lengths.
+    max_src_len = max(len(src_ids) for src_ids, _, _ in pairs)
+    max_tgt_len = max(len(tgt_ids) for _, tgt_ids, _ in pairs) + 1
+
+    src_batch = []
+    tgt_in_batch = []
+    tgt_out_batch = []
+
+    for src_ids, tgt_ids, _ in pairs:
+
+        # Pad source sequences on the right.
+        src_padded = src_ids + [PAD] * (max_src_len - len(src_ids))
+
+        # Decoder input: prepend BOS and pad on the right.
+        tgt_in = [BOS] + tgt_ids
+        tgt_in += [PAD] * (max_tgt_len - len(tgt_in))
+
+        # Decoder target: append EOS and pad on the right.
+        tgt_out = tgt_ids + [EOS]
+        tgt_out += [PAD] * (max_tgt_len - len(tgt_out))
+
+        src_batch.append(src_padded)
+        tgt_in_batch.append(tgt_in)
+        tgt_out_batch.append(tgt_out)
+
+    # Convert padded sequences into PyTorch long tensors.
+    src = torch.tensor(src_batch, dtype=torch.long)
+    tgt_in = torch.tensor(tgt_in_batch, dtype=torch.long)
+    tgt_out = torch.tensor(tgt_out_batch, dtype=torch.long)
+
+    # Create boolean masks: True for real tokens, False for padding.
+    src_mask = src != PAD
+    tgt_mask = tgt_out != PAD
+
+    return src, src_mask, tgt_in, tgt_out, tgt_mask
+
+
+def make_batches(pairs, batch_size=80, group=20, seed=0):
+    """
+    Create length-sorted, padded minibatches following the
+    RNNsearch paper's minibatch preparation strategy.
+
+    The corpus indices are shuffled once. Each window of
+    batch_size * group sentence pairs is then stably sorted
+    by source sentence length before being divided into minibatches.
+
+    Args:
+        pairs (list): Parallel corpus of (src_ids, tgt_ids, align) triples.
+        batch_size (int): Maximum number of sentence pairs per minibatch.
+        group (int): Number of minibatches in each sorting window.
+        seed (int): Random seed controlling the initial shuffle.
+
+    Returns:
+        list[tuple[torch.Tensor, ...]]:
+            A list of padded minibatches, each containing:
+            (src, src_mask, tgt_in, tgt_out, tgt_mask).
+    """
+    if batch_size <= 0:
+        raise ValueError("batch_size must be a positive integer.")
+
+    if group <= 0:
+        raise ValueError("group must be a positive integer.")
+
+    # Shuffle corpus indices exactly once using a local random generator.
+    indices = list(range(len(pairs)))
+    rng = random.Random(seed)
+    rng.shuffle(indices)
+
+    batches = []
+
+    # Each sorting window contains batch_size * group sentence pairs.
+    window_size = batch_size * group
+
+    for start in range(0, len(indices), window_size):
+
+        # Extract the current window of shuffled indices.
+        window = indices[start:start + window_size]
+
+        # Stable sort by source sentence length (shortest first).
+        sorted_window = sorted(
+            window,
+            key=lambda idx: len(pairs[idx][0])
+        )
+
+        # Divide the sorted window into consecutive minibatches.
+        for batch_start in range(0, len(sorted_window), batch_size):
+
+            batch_indices = sorted_window[
+                batch_start:batch_start + batch_size
+            ]
+
+            batch_pairs = [pairs[idx] for idx in batch_indices]
+
+            # Pad the current minibatch and store its five tensors.
+            batches.append(pad_batch(batch_pairs))
+
+    return batches
+
