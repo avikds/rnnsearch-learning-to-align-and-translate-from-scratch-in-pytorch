@@ -21,6 +21,7 @@ python scaffold.py
 - [x] **9.** train_model
 - [x] **10.** greedy_translate
 - [x] **11.** bleu_by_length
+- [x] **12.** alignment_accuracy
 
 ---
 

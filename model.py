@@ -1504,3 +1504,168 @@ def bleu_by_length(pairs, hyps, edges):
 
     return scores
 
+# Step 12 - alignment_accuracy
+def attention_maps(model, pairs):
+    """
+    Extract attention maps from a trained RNNsearch model.
+
+    The model uses teacher forcing with the reference target sentences.
+    Padding positions are removed from every attention map.
+
+    Args:
+        model (nn.Module): Trained RNNsearch model.
+        pairs (list): Parallel corpus containing
+            (src_ids, tgt_ids, align) triples.
+
+    Returns:
+        list[torch.Tensor]:
+            One attention map per sentence, with shape
+            (len(tgt_ids), len(src_ids)).
+    """
+    if not pairs:
+        return []
+
+    # Switch the model to evaluation mode.
+    model.eval()
+
+    # Create one padded batch containing all sentence pairs.
+    src, src_mask, tgt_in, _, _ = pad_batch(pairs)
+
+    # Find the device on which the model parameters are stored.
+    parameter = next(model.parameters(), None)
+    device = parameter.device if parameter is not None else src.device
+
+    # Move the batch to the model's device.
+    src = src.to(device)
+    src_mask = src_mask.to(device)
+    tgt_in = tgt_in.to(device)
+
+    # Disable gradient computation during attention extraction.
+    with torch.no_grad():
+
+        # Run teacher-forced decoding using reference translations.
+        _, alphas = model(
+            src,
+            src_mask,
+            tgt_in
+        )
+
+        maps = []
+
+        # Remove padding positions separately for every sentence.
+        for b, (src_ids, tgt_ids, _) in enumerate(pairs):
+
+            # Keep only real target rows and real source columns.
+            # The final EOS prediction row is excluded.
+            attention = alphas[
+                b,
+                :len(tgt_ids),
+                :len(src_ids)
+            ]
+
+            # Store the attention map without its computation graph.
+            maps.append(attention.detach())
+
+    return maps
+
+
+def alignment_accuracy(maps, pairs):
+    """
+    Evaluate learned attention against the ground-truth alignments.
+
+    Four metrics are calculated:
+
+        1. exact:
+           Fraction of target words whose highest-attention source
+           position matches the true source position.
+
+        2. near:
+           Fraction of target words whose highest-attention source
+           position is within one position of the true alignment.
+
+        3. weight:
+           Mean attention weight assigned to the correct source word.
+
+        4. reordered:
+           Among reordered target words (j != i), the fraction for
+           which the true source position receives more attention
+           than the diagonal source position.
+
+    Args:
+        maps (list[torch.Tensor]): Attention maps, one per sentence.
+            Each map has shape (len(tgt_ids), len(src_ids)).
+
+        pairs (list): Parallel corpus containing
+            (src_ids, tgt_ids, align) triples.
+
+    Returns:
+        tuple[float, float, float, float]:
+            (exact, near, weight, reordered).
+            All metrics are between 0.0 and 1.0.
+    """
+    if len(maps) != len(pairs):
+        raise ValueError("maps and pairs must have the same length.")
+
+    # Counters for the four evaluation metrics.
+    total_words = 0
+    exact_count = 0
+    near_count = 0
+    weight_sum = 0.0
+
+    reordered_total = 0
+    reordered_correct = 0
+
+    # Evaluate every target word in every sentence.
+    for attention, (src_ids, tgt_ids, align) in zip(maps, pairs):
+
+        for i, j in enumerate(align):
+
+            # Get the attention distribution for target position i.
+            row = attention[i]
+
+            # Determine the predicted source position.
+            # torch.argmax returns the first position in case of a tie.
+            predicted_position = int(row.argmax().item())
+
+            # Update the total number of evaluated target words.
+            total_words += 1
+
+            # Metric 1: Exact alignment accuracy.
+            if predicted_position == j:
+                exact_count += 1
+
+            # Metric 2: Near alignment accuracy.
+            if abs(predicted_position - j) <= 1:
+                near_count += 1
+
+            # Metric 3: Attention weight assigned to the true position.
+            weight_sum += float(row[j].item())
+
+            # Metric 4: Evaluate reordered target words only.
+            if j != i:
+
+                reordered_total += 1
+
+                # Check whether the true source position receives
+                # more attention than the original diagonal position.
+                if row[j].item() > row[i].item():
+                    reordered_correct += 1
+
+    # Return zero metrics when there are no target words.
+    if total_words == 0:
+        return 0.0, 0.0, 0.0, 0.0
+
+    # Calculate the four final evaluation metrics.
+    exact = exact_count / total_words
+    near = near_count / total_words
+    weight = weight_sum / total_words
+
+    # Avoid division by zero when no words were reordered.
+    reordered = (
+        reordered_correct / reordered_total
+        if reordered_total > 0
+        else 0.0
+    )
+
+    return exact, near, weight, reordered
+
