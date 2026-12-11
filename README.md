@@ -15,6 +15,7 @@ python scaffold.py
 - [x] **3.** make_batches
 - [x] **4.** BiEncoder
 - [x] **5.** AlignmentModel
+- [x] **6.** MaxoutReadout
 
 ---
 

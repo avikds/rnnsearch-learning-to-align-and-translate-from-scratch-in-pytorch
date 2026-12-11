@@ -511,3 +511,119 @@ class AlignmentModel(nn.Module):
 
         return context, alpha
 
+# Step 6 - MaxoutReadout
+class MaxoutReadout(nn.Module):
+    """
+    Deep output layer with maxout units for the RNNsearch decoder.
+
+    Combines the decoder hidden state, previous target-word embedding,
+    and attention context vector to produce target vocabulary logits.
+
+    Maxout is applied over neighboring pairs of projected features.
+    """
+
+    def __init__(self, dec_size, embed_size, context_size,
+                 maxout_size, vocab_size):
+        """
+        Initialize the deep output layer.
+
+        Args:
+            dec_size (int): Dimensionality of the decoder hidden state.
+            embed_size (int): Dimensionality of the target embedding.
+            context_size (int): Dimensionality of the attention context.
+            maxout_size (int): Number of maxout units.
+            vocab_size (int): Number of target vocabulary tokens.
+        """
+        super().__init__()
+
+        self.maxout_size = maxout_size
+
+        # Project the decoder hidden state into the maxout space.
+        # Includes a bias term.
+        self.U_o = nn.Linear(
+            dec_size,
+            2 * maxout_size,
+            bias=True
+        )
+
+        # Project the previous target-word embedding.
+        # No bias term.
+        self.V_o = nn.Linear(
+            embed_size,
+            2 * maxout_size,
+            bias=False
+        )
+
+        # Project the attention context vector.
+        # No bias term.
+        self.C_o = nn.Linear(
+            context_size,
+            2 * maxout_size,
+            bias=False
+        )
+
+        # Project the maxout representation into target vocabulary logits.
+        # Includes a bias term.
+        self.W_o = nn.Linear(
+            maxout_size,
+            vocab_size,
+            bias=True
+        )
+
+    def forward(self, s, y_emb, c):
+        """
+        Compute target vocabulary logits using the maxout operation.
+
+        The projected representation is:
+
+            t_tilde = U_o(s) + V_o(y_emb) + C_o(c)
+
+        Maxout is applied over neighboring feature pairs:
+
+            t_j = max(t_tilde[2j], t_tilde[2j + 1])
+
+        Finally, vocabulary logits are calculated using:
+
+            logits = W_o(t)
+
+        Args:
+            s (torch.Tensor): Decoder hidden state.
+                Shape: (..., dec_size).
+
+            y_emb (torch.Tensor): Embedding of the previous target word.
+                Shape: (..., embed_size).
+
+            c (torch.Tensor): Attention context vector.
+                Shape: (..., context_size).
+
+        Returns:
+            torch.Tensor:
+                Unnormalized vocabulary logits.
+                Shape: (..., vocab_size).
+        """
+        # Combine the three projected input representations.
+        # Shape: (..., 2 * maxout_size).
+        hidden = (
+            self.U_o(s)
+            + self.V_o(y_emb)
+            + self.C_o(c)
+        )
+
+        # Reshape the final dimension into neighboring feature pairs.
+        # Shape: (..., maxout_size, 2).
+        hidden = hidden.reshape(
+            *hidden.shape[:-1],
+            self.maxout_size,
+            2
+        )
+
+        # Apply maxout by taking the maximum of each neighboring pair.
+        # Shape: (..., maxout_size).
+        maxout = hidden.max(dim=-1).values
+
+        # Project the maxout representation into vocabulary logits.
+        # Shape: (..., vocab_size).
+        logits = self.W_o(maxout)
+
+        return logits
+
