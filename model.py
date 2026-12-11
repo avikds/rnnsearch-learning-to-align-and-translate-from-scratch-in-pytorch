@@ -278,3 +278,93 @@ def make_batches(pairs, batch_size=80, group=20, seed=0):
 
     return batches
 
+# Step 4 - BiEncoder
+import torch.nn as nn
+
+
+class BiEncoder(nn.Module):
+    """
+    Bidirectional GRU encoder for the RNNsearch architecture.
+
+    A shared embedding layer converts source token IDs into embeddings.
+    A bidirectional GRU then produces a forward and backward hidden
+    representation for every source token.
+
+    The two directional representations are concatenated to form
+    the final annotation vectors.
+    """
+
+    def __init__(self, vocab_size, embed_size, hidden_size):
+        """
+        Initialize the embedding layer and bidirectional GRU.
+
+        Args:
+            vocab_size (int): Number of source vocabulary tokens.
+            embed_size (int): Dimensionality of token embeddings.
+            hidden_size (int): Hidden size of each GRU direction.
+        """
+        super().__init__()
+
+        # One shared embedding matrix for both GRU directions.
+        self.embed = nn.Embedding(vocab_size, embed_size)
+
+        # Bidirectional GRU with separate forward and backward recurrent
+        # networks. Each direction has hidden_size hidden units.
+        self.rnn = nn.GRU(
+            input_size=embed_size,
+            hidden_size=hidden_size,
+            batch_first=True,
+            bidirectional=True
+        )
+
+    def forward(self, src, src_mask):
+        """
+        Encode a padded batch of source sentences.
+
+        Packed sequences ensure that the backward GRU starts from the
+        actual last word of each sentence rather than its padding tokens.
+
+        Args:
+            src (torch.Tensor): Source token IDs of shape (B, T).
+            src_mask (torch.Tensor): Boolean source mask of shape (B, T).
+                True indicates a real token; False indicates padding.
+
+        Returns:
+            torch.Tensor:
+                Encoder annotations of shape (B, T, 2 * hidden_size).
+                Each annotation concatenates the forward and backward
+                hidden states. Padded positions contain zeros.
+        """
+        # Convert source token IDs into embeddings: (B, T, embed_size).
+        embedded = self.embed(src)
+
+        # Calculate actual sentence lengths on the CPU.
+        lengths = src_mask.sum(dim=1).to(device="cpu")
+
+        # Pack the embedded sequences so that the backward GRU processes
+        # each sentence only up to its actual last source token.
+        packed = nn.utils.rnn.pack_padded_sequence(
+            embedded,
+            lengths,
+            batch_first=True,
+            enforce_sorted=False
+        )
+
+        # Run the packed sequences through the bidirectional GRU.
+        packed_output, _ = self.rnn(packed)
+
+        # Unpack the annotations and restore the original padded length.
+        annotations, _ = nn.utils.rnn.pad_packed_sequence(
+            packed_output,
+            batch_first=True,
+            total_length=src.size(1)
+        )
+
+        # Explicitly ensure that padded positions contain zeros.
+        annotations = annotations * src_mask.unsqueeze(-1).to(
+            dtype=annotations.dtype,
+            device=annotations.device
+        )
+
+        return annotations
+
