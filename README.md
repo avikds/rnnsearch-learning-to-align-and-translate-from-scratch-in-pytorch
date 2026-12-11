@@ -18,6 +18,7 @@ python scaffold.py
 - [x] **6.** MaxoutReadout
 - [x] **7.** RNNsearch
 - [x] **8.** RNNencdec
+- [x] **9.** train_model
 
 ---
 

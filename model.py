@@ -1112,3 +1112,142 @@ class RNNencdec(nn.Module):
         # The baseline does not produce attention weights.
         return logits, None
 
+# Step 9 - train_model
+import torch.nn.functional as F
+
+
+def sentence_nll(logits, tgt_out, tgt_mask):
+    """
+    Calculate the mean sentence-level negative log-likelihood.
+
+    Cross-entropy is computed at every target position. Padded
+    positions are excluded using tgt_mask. The remaining token
+    losses are summed within each sentence, then averaged across
+    the minibatch.
+
+    Args:
+        logits (torch.Tensor): Model predictions,
+            shape (B, Ty, V).
+        tgt_out (torch.Tensor): Reference target token IDs,
+            shape (B, Ty).
+        tgt_mask (torch.Tensor): Boolean target mask,
+            shape (B, Ty). True indicates a real target token.
+
+    Returns:
+        torch.Tensor: Scalar mean sentence negative log-likelihood.
+    """
+    batch_size, target_length, vocab_size = logits.shape
+
+    # Compute cross-entropy independently for every target position.
+    # Flattening allows cross_entropy to process all positions together.
+    token_losses = F.cross_entropy(
+        logits.reshape(-1, vocab_size),
+        tgt_out.reshape(-1),
+        reduction="none"
+    )
+
+    # Restore the original batch and target sequence dimensions.
+    token_losses = token_losses.reshape(
+        batch_size,
+        target_length
+    )
+
+    # Exclude padded target positions from the loss.
+    token_losses = token_losses * tgt_mask.to(
+        dtype=token_losses.dtype,
+        device=token_losses.device
+    )
+
+    # Sum token losses within each sentence.
+    sentence_losses = token_losses.sum(dim=1)
+
+    # Average sentence losses across the minibatch.
+    return sentence_losses.mean()
+
+
+def train_model(model, batches, epochs=1, lr=0.005, clip=1.0):
+    """
+    Train a translation model using sentence-level negative
+    log-likelihood and gradient-norm clipping.
+
+    Training procedure:
+        1. Create an Adam optimizer.
+        2. Iterate through minibatches in their given order.
+        3. Perform teacher-forced forward propagation.
+        4. Calculate sentence-level negative log-likelihood.
+        5. Backpropagate the loss.
+        6. Clip the global gradient norm.
+        7. Update model parameters.
+
+    Args:
+        model (nn.Module): RNNsearch or RNNencdec model.
+        batches (list): Minibatches containing
+            (src, src_mask, tgt_in, tgt_out, tgt_mask).
+        epochs (int): Number of training epochs.
+        lr (float): Adam learning rate.
+        clip (float): Maximum gradient norm.
+
+    Returns:
+        list[float]: Training loss recorded after every minibatch update.
+    """
+    # Create the Adam optimizer once for the entire training process.
+    optimizer = torch.optim.Adam(
+        model.parameters(),
+        lr=lr
+    )
+
+    # Use the device on which the model parameters are stored.
+    device = next(model.parameters()).device
+
+    # Store one loss value for every optimizer update.
+    losses = []
+
+    # Enable training mode.
+    model.train()
+
+    for epoch in range(epochs):
+
+        # Process minibatches in their existing order.
+        for src, src_mask, tgt_in, tgt_out, tgt_mask in batches:
+
+            # Move the minibatch tensors to the model's device.
+            src = src.to(device)
+            src_mask = src_mask.to(device)
+            tgt_in = tgt_in.to(device)
+            tgt_out = tgt_out.to(device)
+            tgt_mask = tgt_mask.to(device)
+
+            # Forward pass using teacher forcing.
+            logits, _ = model(
+                src,
+                src_mask,
+                tgt_in
+            )
+
+            # Calculate the mean sentence-level negative log-likelihood.
+            loss = sentence_nll(
+                logits,
+                tgt_out,
+                tgt_mask
+            )
+
+            # Clear gradients from the previous update.
+            optimizer.zero_grad()
+
+            # Backpropagate the loss.
+            loss.backward()
+
+            # Clip the global gradient norm to the specified maximum.
+            nn.utils.clip_grad_norm_(
+                model.parameters(),
+                clip
+            )
+
+            # Update model parameters.
+            optimizer.step()
+
+            # Record the loss value for this minibatch update.
+            losses.append(loss.item())
+
+    return losses
+
