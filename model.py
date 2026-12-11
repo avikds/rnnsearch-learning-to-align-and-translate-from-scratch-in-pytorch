@@ -885,3 +885,230 @@ class RNNsearch(nn.Module):
 
         return logits, alphas
 
+# Step 8 - RNNencdec
+class RNNencdec(nn.Module):
+    """
+    Traditional RNN Encoder-Decoder baseline for neural machine translation.
+
+    Unlike RNNsearch, this model does not use attention. The entire
+    source sentence is compressed into a single fixed-length context
+    vector, which is provided to the decoder at every target step.
+    """
+
+    def __init__(
+        self,
+        src_vocab,
+        tgt_vocab,
+        embed_size=32,
+        hidden_size=64,
+        maxout_size=32
+    ):
+        """
+        Initialize the RNN Encoder-Decoder model.
+
+        Args:
+            src_vocab (int): Source vocabulary size.
+            tgt_vocab (int): Target vocabulary size.
+            embed_size (int): Dimensionality of source and target embeddings.
+            hidden_size (int): Hidden dimension of encoder and decoder GRUs.
+            maxout_size (int): Number of maxout units in the readout layer.
+        """
+        super().__init__()
+
+        n = hidden_size
+
+        # Source vocabulary embedding layer.
+        self.embed = nn.Embedding(
+            src_vocab,
+            embed_size
+        )
+
+        # Unidirectional GRU encoder.
+        # It compresses the source sentence into one final hidden state.
+        self.encoder = nn.GRU(
+            input_size=embed_size,
+            hidden_size=n,
+            batch_first=True
+        )
+
+        # Target vocabulary embedding layer.
+        self.tgt_embed = nn.Embedding(
+            tgt_vocab,
+            embed_size
+        )
+
+        # Transform the encoder context vector into the initial
+        # decoder hidden state.
+        self.W_s = nn.Linear(n, n)
+
+        # Unidirectional GRU decoder.
+        # Its input is the concatenation of the previous target
+        # embedding and the fixed encoder context vector.
+        self.decoder = nn.GRU(
+            input_size=embed_size + n,
+            hidden_size=n,
+            batch_first=True
+        )
+
+        # Deep output layer with maxout units.
+        self.readout = MaxoutReadout(
+            n,
+            embed_size,
+            n,
+            maxout_size,
+            tgt_vocab
+        )
+
+        # Initialize model parameters using the shared initialization.
+        init_weights(self)
+
+    def encode(self, src, src_mask):
+        """
+        Encode source sentences into fixed-length context vectors.
+
+        Padded source sequences are packed so that the encoder processes
+        only real source tokens.
+
+        Args:
+            src (torch.Tensor): Source token IDs, shape (B, Tx).
+            src_mask (torch.Tensor): Boolean source mask, shape (B, Tx).
+
+        Returns:
+            tuple:
+                c: Final encoder hidden state, shape (B, hidden_size).
+                s0: Initial decoder state, shape (B, hidden_size).
+        """
+        # Embed the source token IDs.
+        embedded = self.embed(src)
+
+        # Calculate actual source lengths on the CPU.
+        lengths = src_mask.sum(dim=1).to(device="cpu")
+
+        # Pack the embedded sequences to exclude padding positions.
+        packed = nn.utils.rnn.pack_padded_sequence(
+            embedded,
+            lengths,
+            batch_first=True,
+            enforce_sorted=False
+        )
+
+        # Run the packed sequences through the unidirectional encoder.
+        _, h_n = self.encoder(packed)
+
+        # Extract the final hidden state of each source sentence.
+        # Shape: (B, hidden_size).
+        c = h_n[-1]
+
+        # Initialize the decoder hidden state from the context vector.
+        s0 = torch.tanh(self.W_s(c))
+
+        return c, s0
+
+    def decode_step(self, y_prev, s, memory):
+        """
+        Perform one decoder step using a fixed encoder context vector.
+
+        Args:
+            y_prev (torch.Tensor): Previous target token IDs,
+                shape (B,).
+
+            s (torch.Tensor): Previous decoder hidden state,
+                shape (B, hidden_size).
+
+            memory (torch.Tensor): Fixed encoder context vector,
+                shape (B, hidden_size).
+
+        Returns:
+            tuple:
+                logits: Target vocabulary logits, shape (B, tgt_vocab).
+                s_new: Updated decoder state, shape (B, hidden_size).
+                None: Placeholder for compatibility with RNNsearch.
+        """
+        c = memory
+
+        # Embed the previous target token.
+        y_emb = self.tgt_embed(y_prev)
+
+        # Concatenate the target embedding and fixed source context.
+        # Add a sequence dimension for the GRU.
+        decoder_input = torch.cat(
+            [y_emb, c],
+            dim=-1
+        ).unsqueeze(1)
+
+        # Perform one decoder step.
+        # GRU hidden states have shape (1, B, hidden_size).
+        _, h_n = self.decoder(
+            decoder_input,
+            s.unsqueeze(0)
+        )
+
+        # Extract the updated decoder hidden state.
+        s_new = h_n.squeeze(0)
+
+        # Generate target vocabulary logits.
+        logits = self.readout(
+            s_new,
+            y_emb,
+            c
+        )
+
+        # No attention weights are produced by this baseline.
+        return logits, s_new, None
+
+    def forward(self, src, src_mask, tgt_in):
+        """
+        Perform teacher-forced decoding over the target sequence.
+
+        The complete target sequence is processed in one GRU call.
+        The fixed source context vector is repeated across all target
+        positions and concatenated with the target embeddings.
+
+        Args:
+            src (torch.Tensor): Source token IDs, shape (B, Tx).
+            src_mask (torch.Tensor): Source padding mask, shape (B, Tx).
+            tgt_in (torch.Tensor): Target input IDs, shape (B, Ty).
+
+        Returns:
+            tuple:
+                logits: Target vocabulary logits, shape (B, Ty, V).
+                None: No attention weights are produced.
+        """
+        # Encode the source sentences into fixed-length context vectors.
+        c, s0 = self.encode(src, src_mask)
+
+        # Embed the complete target input sequence.
+        y_emb = self.tgt_embed(tgt_in)
+
+        # Repeat the fixed context vector across the target time dimension.
+        # Shape: (B, Ty, hidden_size).
+        context = c.unsqueeze(1).expand(
+            -1,
+            tgt_in.size(1),
+            -1
+        )
+
+        # Concatenate target embeddings with the fixed source context.
+        # Shape: (B, Ty, embed_size + hidden_size).
+        decoder_input = torch.cat(
+            [y_emb, context],
+            dim=-1
+        )
+
+        # Run the complete target sequence through the decoder GRU.
+        # Shape: (B, Ty, hidden_size).
+        decoder_output, _ = self.decoder(
+            decoder_input,
+            s0.unsqueeze(0)
+        )
+
+        # Generate vocabulary logits at every target position.
+        logits = self.readout(
+            decoder_output,
+            y_emb,
+            context
+        )
+
+        # The baseline does not produce attention weights.
+        return logits, None
+

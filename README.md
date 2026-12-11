@@ -17,6 +17,7 @@ python scaffold.py
 - [x] **5.** AlignmentModel
 - [x] **6.** MaxoutReadout
 - [x] **7.** RNNsearch
+- [x] **8.** RNNencdec
 
 ---
 
