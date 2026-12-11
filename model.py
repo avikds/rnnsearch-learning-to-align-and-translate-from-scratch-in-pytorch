@@ -1251,3 +1251,104 @@ def train_model(model, batches, epochs=1, lr=0.005, clip=1.0):
 
     return losses
 
+# Step 10 - greedy_translate
+def greedy_translate(model, sources, max_len=None):
+    """
+    Translate source sentences using greedy autoregressive decoding.
+
+    The model generates one target token at a time, selecting the
+    highest-scoring token at each step and feeding it back as input.
+
+    Decoding stops after max_len steps. EOS and all tokens following
+    the first EOS are excluded from the returned translations.
+
+    Args:
+        model (nn.Module): RNNsearch or RNNencdec translation model.
+        sources (list[list[int]]): Source sentences represented by IDs.
+        max_len (int or None): Maximum number of decoding steps.
+            Defaults to the longest source sentence length plus 10.
+
+    Returns:
+        list[list[int]]: Generated target sentences without EOS.
+    """
+    if not sources:
+        return []
+
+    # Switch the model to evaluation mode.
+    model.eval()
+
+    # Create a padded source batch.
+    src, src_mask, _, _, _ = pad_batch(
+        [(sentence, [], []) for sentence in sources]
+    )
+
+    # Determine the model's device when available.
+    # Lightweight test models may not implement parameters().
+    device = src.device
+
+    parameters_fn = getattr(model, "parameters", None)
+
+    if callable(parameters_fn):
+        first_parameter = next(parameters_fn(), None)
+
+        if first_parameter is not None:
+            device = first_parameter.device
+
+    # Move source tensors to the model's device.
+    src = src.to(device)
+    src_mask = src_mask.to(device)
+
+    # Determine the maximum number of decoding steps.
+    if max_len is None:
+        max_len = int(src_mask.sum(dim=1).max().item()) + 10
+
+    if max_len < 0:
+        raise ValueError("max_len must be non-negative.")
+
+    # Initialize previous target tokens with BOS.
+    y_prev = torch.full(
+        (len(sources),),
+        BOS,
+        dtype=torch.long,
+        device=device
+    )
+
+    # Store generated tokens separately for each sentence.
+    translations = [[] for _ in sources]
+
+    # Disable gradient computation for both encoding and decoding.
+    with torch.no_grad():
+
+        # Encode the complete source batch once.
+        memory, s = model.encode(src, src_mask)
+
+        # Generate target tokens autoregressively.
+        for _ in range(max_len):
+
+            # Predict the next token using the previous token and state.
+            logits, s, _ = model.decode_step(
+                y_prev,
+                s,
+                memory
+            )
+
+            # Select the highest-scoring token for each sentence.
+            y_next = logits.argmax(dim=-1)
+
+            # Store the predictions.
+            next_tokens = y_next.tolist()
+
+            for i, token in enumerate(next_tokens):
+                translations[i].append(token)
+
+            # Feed the predicted tokens into the next decoding step.
+            y_prev = y_next
+
+    # Remove EOS and everything generated after its first occurrence.
+    for i, sentence in enumerate(translations):
+        if EOS in sentence:
+            eos_index = sentence.index(EOS)
+            translations[i] = sentence[:eos_index]
+
+    return translations
+
