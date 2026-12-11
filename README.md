@@ -20,6 +20,7 @@ python scaffold.py
 - [x] **8.** RNNencdec
 - [x] **9.** train_model
 - [x] **10.** greedy_translate
+- [x] **11.** bleu_by_length
 
 ---
 

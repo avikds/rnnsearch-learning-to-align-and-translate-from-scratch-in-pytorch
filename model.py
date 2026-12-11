@@ -1352,3 +1352,155 @@ def greedy_translate(model, sources, max_len=None):
 
     return translations
 
+# Step 11 - bleu_by_length
+import math
+from collections import Counter
+
+
+def corpus_bleu(hyps, refs, max_n=4):
+    """
+    Calculate corpus-level BLEU score for hypotheses against references.
+
+    Implements modified n-gram precision with clipped counts,
+    geometric mean, and brevity penalty.
+
+    Each hypothesis is compared with its corresponding reference.
+    N-gram counts are clipped separately for each sentence pair
+    before being accumulated across the corpus.
+
+    Args:
+        hyps (list[list[int]]): Hypothesis translations.
+        refs (list[list[int]]): Reference translations.
+        max_n (int): Maximum n-gram order (default: 4).
+
+    Returns:
+        float: Corpus BLEU score between 0.0 and 1.0.
+    """
+    if len(hyps) != len(refs):
+        raise ValueError("hyps and refs must have the same length.")
+
+    if max_n <= 0:
+        raise ValueError("max_n must be a positive integer.")
+
+    # Calculate total hypothesis and reference lengths.
+    c = sum(len(hyp) for hyp in hyps)
+    r = sum(len(ref) for ref in refs)
+
+    # BLEU is zero when the hypothesis corpus is empty.
+    if c == 0:
+        return 0.0
+
+    precisions = []
+
+    # Calculate modified precision for each n-gram order.
+    for n in range(1, max_n + 1):
+
+        clipped_count = 0
+        total_count = 0
+
+        for hyp, ref in zip(hyps, refs):
+
+            # Count n-grams in the hypothesis.
+            hyp_ngrams = Counter(
+                tuple(hyp[i:i + n])
+                for i in range(len(hyp) - n + 1)
+            )
+
+            # Count n-grams in the corresponding reference.
+            ref_ngrams = Counter(
+                tuple(ref[i:i + n])
+                for i in range(len(ref) - n + 1)
+            )
+
+            # Count all hypothesis n-grams.
+            total_count += sum(hyp_ngrams.values())
+
+            # Apply clipped n-gram counts.
+            for ngram, count in hyp_ngrams.items():
+                clipped_count += min(
+                    count,
+                    ref_ngrams[ngram]
+                )
+
+        # Return zero if no hypothesis n-grams exist at this order.
+        if total_count == 0:
+            return 0.0
+
+        # Calculate modified n-gram precision.
+        precision = clipped_count / total_count
+
+        # BLEU is zero if any modified precision is zero.
+        if precision == 0:
+            return 0.0
+
+        precisions.append(precision)
+
+    # Calculate the brevity penalty.
+    if c > r:
+        bp = 1.0
+    else:
+        bp = math.exp(1.0 - r / c)
+
+    # Calculate the geometric mean of modified precisions.
+    log_precision = sum(
+        math.log(p) for p in precisions
+    ) / max_n
+
+    # Return the final corpus BLEU score.
+    return bp * math.exp(log_precision)
+
+
+def bleu_by_length(pairs, hyps, edges):
+    """
+    Calculate BLEU scores grouped by source sentence length.
+
+    Each bucket contains sentence pairs whose source length satisfies
+    lo <= source_length <= hi.
+
+    The BLEU score for each bucket is multiplied by 100.
+
+    Args:
+        pairs (list): Parallel corpus containing
+            (src_ids, tgt_ids, align) triples.
+        hyps (list[list[int]]): Hypothesis translations in the same
+            order as the corpus pairs.
+        edges (list[tuple[int, int]]): Inclusive source-length buckets.
+
+    Returns:
+        list[float]: BLEU scores (0 to 100), one for each bucket.
+                     Empty buckets receive a score of 0.0.
+    """
+    if len(pairs) != len(hyps):
+        raise ValueError("pairs and hyps must have the same length.")
+
+    scores = []
+
+    # Evaluate each source-length bucket independently.
+    for lo, hi in edges:
+
+        bucket_hyps = []
+        bucket_refs = []
+
+        # Select sentence pairs belonging to the current bucket.
+        for (src_ids, tgt_ids, align), hyp in zip(pairs, hyps):
+
+            src_length = len(src_ids)
+
+            if lo <= src_length <= hi:
+                bucket_hyps.append(hyp)
+                bucket_refs.append(tgt_ids)
+
+        # Empty buckets receive a BLEU score of zero.
+        if not bucket_hyps:
+            scores.append(0.0)
+        else:
+            # Compute corpus BLEU and convert it to percentage.
+            score = 100.0 * corpus_bleu(
+                bucket_hyps,
+                bucket_refs
+            )
+
+            scores.append(score)
+
+    return scores
+
