@@ -11,6 +11,7 @@ python scaffold.py
 ## Steps
 
 - [x] **1.** toy_translate
+- [x] **2.** make_corpus
 
 ---
 
